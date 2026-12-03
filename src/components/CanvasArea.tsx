@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, useCallback, useImperativeHandle, forwardRef } from 'react';
 import { fabric } from 'fabric';
 import { loadPdfPage } from '@/lib/pdf-loader';
-import { exportCanvasToPdf } from '@/lib/pdf-exporter';
+import { exportCanvasToPdf } from '../lib/pdf-exporter';
 
 export interface CanvasAreaRef {
   handleSave: () => void;
@@ -11,11 +11,13 @@ export interface CanvasAreaRef {
 }
 
 interface CanvasAreaProps {
-  file: File | null;
+  file: globalThis.File | null;
   activeTool: string;
   fontFamily: string;
   strokeColor: string;
   fillColor: string;
+  strokeWidth?: number;
+  opacity?: number;
 }
 
 const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
@@ -24,10 +26,16 @@ const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
   fontFamily,
   strokeColor,
   fillColor,
+  strokeWidth = 2,
+  opacity = 0.4,
 }, ref) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fabricCanvasRef = useRef<fabric.Canvas | null>(null);
   const clipboardRef = useRef<fabric.Object | null>(null);
+
+  // 頁碼控制
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [totalPages, setTotalPages] = useState<number>(1);
 
   const historyRef = useRef<string[]>([]);
   const historyIndexRef = useRef<number>(-1);
@@ -111,17 +119,24 @@ const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
 
     const renderPdf = async () => {
       try {
-        const { canvasDataUrl, width, height } = await loadPdfPage(file, 1);
+        const { canvasDataUrl, width, height, totalPages: total } = await loadPdfPage(file, currentPage);
         const canvas = fabricCanvasRef.current;
         if (!canvas) return;
 
+        setTotalPages(total || 1);
         baseWidthRef.current = width;
         baseHeightRef.current = height;
-        setZoomLevel(1);
 
-        canvas.setDimensions({ width, height });
+        canvas.setDimensions({
+          width: width * zoomLevel,
+          height: height * zoomLevel,
+        });
+
+        canvas.clear();
+        canvas.setBackgroundColor('#ffffff', canvas.renderAll.bind(canvas));
 
         fabric.Image.fromURL(canvasDataUrl, (img) => {
+          if (!img || !canvas) return;
           canvas.setBackgroundImage(
             img,
             () => {
@@ -141,9 +156,17 @@ const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
     };
 
     renderPdf();
-  }, [file, updateUndoRedoStatus]);
+  }, [file, currentPage, updateUndoRedoStatus]);
 
-  // 縮放控制
+  // 頁碼與縮放
+  const handlePrevPage = () => {
+    if (currentPage > 1) setCurrentPage((prev) => prev - 1);
+  };
+
+  const handleNextPage = () => {
+    if (currentPage < totalPages) setCurrentPage((prev) => prev + 1);
+  };
+
   const applyZoom = useCallback((newZoom: number) => {
     const canvas = fabricCanvasRef.current;
     if (!canvas) return;
@@ -163,22 +186,29 @@ const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
   const handleZoomOut = () => applyZoom(zoomLevel - 0.15);
   const handleZoomReset = () => applyZoom(1);
 
-  // 同步屬性（字型與色彩）
+  // 🛠️ 同步屬性修正：修復色彩與無填滿無反應問題
   useEffect(() => {
     const canvas = fabricCanvasRef.current;
     if (!canvas) return;
     const activeObj = canvas.getActiveObject();
-    if (activeObj) {
-      if (activeObj.type === 'i-text' || activeObj.type === 'text') {
-        if (fontFamily)(activeObj as any).get('fontFamily');
-        if (strokeColor && strokeColor !== '#000000') activeObj.set('fill', strokeColor);
-      } else {
-        if (fillColor) activeObj.set('fill', fillColor);
-        if (strokeColor) activeObj.set('stroke', strokeColor);
+    if (!activeObj) return;
+
+    // 處理「無填滿」的特殊情況
+    const actualFill = fillColor === '#ffffff00' || !fillColor ? 'transparent' : fillColor;
+
+    if (activeObj.type === 'i-text' || activeObj.type === 'text') {
+      if (fontFamily) (activeObj as any).set('fontFamily', fontFamily);
+      if (strokeColor) activeObj.set('fill', strokeColor);
+    } else {
+      activeObj.set('fill', actualFill);
+      if (strokeColor) activeObj.set('stroke', strokeColor);
+      if (typeof strokeWidth === 'number' && !isNaN(strokeWidth)) {
+        activeObj.set('strokeWidth', strokeWidth);
       }
-      canvas.requestRenderAll();
+      if (typeof opacity === 'number') activeObj.set('opacity', opacity);
     }
-  }, [fillColor, strokeColor, fontFamily]);
+    canvas.requestRenderAll();
+  }, [fillColor, strokeColor, strokeWidth, fontFamily, opacity]);
 
   // Undo / Redo
   const handleUndo = () => {
@@ -259,13 +289,11 @@ const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
     });
   };
 
-  // 修正文字輸入邏輯
   const addText = () => {
     const canvas = fabricCanvasRef.current;
     if (!canvas) return;
 
-    // 確保文字顏色為深色，防止設為白底/透明看不見
-    const textColor = strokeColor && strokeColor !== '#ffffff' ? strokeColor : '#000000';
+    const textColor = strokeColor || '#000000';
 
     const text = new fabric.IText('點擊輸入文字', {
       left: 150,
@@ -279,7 +307,6 @@ const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
     canvas.add(text);
     canvas.setActiveObject(text);
 
-    // 強制進入文字編輯打字狀態
     setTimeout(() => {
       text.enterEditing();
       text.selectAll();
@@ -289,16 +316,17 @@ const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
 
   const addRect = () => {
     if (!fabricCanvasRef.current) return;
-    const actualFill = fillColor && fillColor !== '#ffffff00' ? fillColor : 'rgba(255, 255, 0, 0.4)';
-    const actualStroke = strokeColor || '#ff0000';
+    const actualFill = fillColor === '#ffffff00' || !fillColor ? 'transparent' : fillColor;
+    const actualStroke = strokeColor || '#000000';
     const rect = new fabric.Rect({
       left: 200,
       top: 200,
       width: 150,
       height: 100,
       fill: actualFill,
+      opacity: opacity,
       stroke: actualStroke,
-      strokeWidth: 2,
+      strokeWidth: strokeWidth,
     });
     fabricCanvasRef.current.add(rect);
     fabricCanvasRef.current.setActiveObject(rect);
@@ -306,15 +334,16 @@ const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
 
   const addCircle = () => {
     if (!fabricCanvasRef.current) return;
-    const actualFill = fillColor && fillColor !== '#ffffff00' ? fillColor : 'rgba(255, 255, 0, 0.4)';
-    const actualStroke = strokeColor || '#ff0000';
+    const actualFill = fillColor === '#ffffff00' || !fillColor ? 'transparent' : fillColor;
+    const actualStroke = strokeColor || '#000000';
     const circle = new fabric.Circle({
       left: 250,
       top: 250,
       radius: 60,
       fill: actualFill,
+      opacity: opacity,
       stroke: actualStroke,
-      strokeWidth: 2,
+      strokeWidth: strokeWidth,
     });
     fabricCanvasRef.current.add(circle);
     fabricCanvasRef.current.setActiveObject(circle);
@@ -334,11 +363,11 @@ const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', width: '100%' }}>
-      {/* 固定懸浮頂部選單 */}
+      {/* 頂部選單 */}
       <div style={{
         position: 'fixed',
         top: '12px',
-        left: 'calc(50% + 100px)',
+        left: '50%',
         transform: 'translateX(-50%)',
         zIndex: 100,
         display: 'flex',
@@ -352,10 +381,19 @@ const CanvasArea = forwardRef<CanvasAreaRef, CanvasAreaProps>(({
         boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.5)',
         color: '#ffffff',
         whiteSpace: 'nowrap',
+        maxWidth: '95vw',
+        overflowX: 'auto',
       }}>
         <div style={{ display: 'flex', gap: '4px', borderRight: '1px solid #334155', paddingRight: '6px' }}>
           <button onClick={triggerSave} style={{ ...btnBaseStyle, backgroundColor: '#059669', color: '#ffffff' }}>💾 儲存</button>
           <button onClick={triggerSaveAs} style={{ ...btnBaseStyle, backgroundColor: '#2563eb', color: '#ffffff' }}>📋 另存</button>
+        </div>
+
+        {/* 頁碼控制 */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', borderRight: '1px solid #334155', paddingRight: '6px' }}>
+          <button onClick={handlePrevPage} disabled={currentPage <= 1} style={{ ...btnBaseStyle, backgroundColor: currentPage > 1 ? '#334155' : 'transparent', color: currentPage > 1 ? '#ffffff' : '#64748b' }}>⬅️</button>
+          <span style={{ fontSize: '11px', color: '#38bdf8', fontWeight: 'bold', padding: '0 4px' }}>{currentPage} / {totalPages} 頁</span>
+          <button onClick={handleNextPage} disabled={currentPage >= totalPages} style={{ ...btnBaseStyle, backgroundColor: currentPage < totalPages ? '#334155' : 'transparent', color: currentPage < totalPages ? '#ffffff' : '#64748b' }}>➡️</button>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '2px', borderRight: '1px solid #334155', paddingRight: '6px' }}>
