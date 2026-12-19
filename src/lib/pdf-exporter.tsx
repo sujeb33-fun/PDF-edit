@@ -1,54 +1,87 @@
-import { fabric } from 'fabric';
+import jsPDF from 'jspdf';
 
-export async function exportModifiedPdf(
-  canvas: fabric.Canvas,
-  fileName: string = 'edited_document.pdf'
-) {
-  if (!canvas) return;
-
-  try {
-    // 將 Fabric Canvas 匯出為圖片
-    const dataUrl = canvas.toDataURL({
-      format: 'png',
-      quality: 1,
-    });
-
-    const width = canvas.getWidth();
-    const height = canvas.getHeight();
-
-    // 動態載入 jsPDF 防止 SSR 階段出錯
-    const { default: jsPDF } = await import('jspdf');
-
-    const pdf = new jsPDF({
-      orientation: width > height ? 'landscape' : 'portrait',
-      unit: 'px',
-      format: [width, height],
-    });
-
-    pdf.addImage(dataUrl, 'PNG', 0, 0, width, height);
-    
-    // 取得 PDF 二進位資料陣列
-    const arrayBuffer = pdf.output('arraybuffer');
-    const pdfBytes = new Uint8Array(arrayBuffer);
-
-    // 強制轉型為 Uint8Array 避免 TypeScript BlobPart 型別錯誤
-   const blob = new Blob([pdfBytes as any], { type: 'application/pdf' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-
-    const downloadName = fileName.endsWith('.pdf') ? fileName : `${fileName}.pdf`;
-    link.download = downloadName.startsWith('edited_') ? downloadName : `edited_${downloadName}`;
-
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  } catch (error) {
-    console.error('PDF 匯出失敗：', error);
-    alert('PDF 匯出失敗，請重試。');
-  }
+export interface ExportPageItem {
+  dataUrl: string;
+  width: number;
+  height: number;
 }
 
-// 導出同名函式供 CanvasArea 使用
-export const exportCanvasToPdf = exportModifiedPdf;
+export async function exportPagesToPdf(
+  pages: ExportPageItem[],
+  fileName: string,
+  existingHandle?: any
+) {
+  if (pages.length === 0) return;
+
+  // 將任意畫素尺寸等比例正規化為標準 A4 點數 (pt)，避免重複存檔越存越大
+  const normalizeSize = (width: number, height: number) => {
+    const isLandscape = width > height;
+    const targetLongSide = 841.89; // A4 長邊 (pt)
+    const targetShortSide = 595.28; // A4 短邊 (pt)
+    const scale = isLandscape
+      ? Math.min(targetLongSide / width, targetShortSide / height)
+      : Math.min(targetShortSide / width, targetLongSide / height);
+
+    return {
+      pdfWidth: width * scale,
+      pdfHeight: height * scale,
+      orientation: (isLandscape ? 'landscape' : 'portrait') as 'landscape' | 'portrait',
+    };
+  };
+
+  const firstSize = normalizeSize(pages[0].width, pages[0].height);
+  const pdf = new jsPDF({
+    orientation: firstSize.orientation,
+    unit: 'pt',
+    format: [firstSize.pdfWidth, firstSize.pdfHeight],
+    compress: true,
+  });
+
+  pages.forEach((page, index) => {
+    const { pdfWidth, pdfHeight, orientation } = normalizeSize(page.width, page.height);
+    if (index > 0) {
+      pdf.addPage([pdfWidth, pdfHeight], orientation);
+    }
+    pdf.addImage(page.dataUrl, 'JPEG', 0, 0, pdfWidth, pdfHeight, undefined, 'FAST');
+  });
+
+  const cleanBaseName = fileName.replace(/\.pdf$/i, '').trim() || '編輯後的PDF文件';
+  const finalFileName = `${cleanBaseName}.pdf`;
+
+  // 1. 若已經先跳出視窗選好位置，直接寫入該檔案（不會再重複跳視窗）
+  if (existingHandle) {
+    const blob = pdf.output('blob');
+    const writable = await existingHandle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    return;
+  }
+
+  // 2. 否則（例如按「儲存」）嘗試跳出 Windows「另存新檔」視窗
+  if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
+    try {
+      const handle = await (window as any).showSaveFilePicker({
+        suggestedName: finalFileName,
+        types: [
+          {
+            description: 'PDF 文件',
+            accept: { 'application/pdf': ['.pdf'] },
+          },
+        ],
+      });
+      const blob = pdf.output('blob');
+      const writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      return;
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return;
+      }
+      console.warn('無法開啟另存新檔視窗，改用瀏覽器直接下載：', err);
+    }
+  }
+
+  // 3. 備援：一般瀏覽器下載
+  pdf.save(finalFileName);
+}
